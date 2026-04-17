@@ -1,0 +1,105 @@
+name: Release Linux x64 Toolchain
+
+'on':
+  workflow_dispatch:
+    inputs:
+      toolchain_ref:
+        description: riscv-gnu-toolchain ref (branch or tag)
+        required: false
+        default: master
+      jobs:
+        description: Parallel make jobs inside container
+        required: false
+        default: '8'
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-linux-x64-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    env:
+      IMAGE_NAME: hpm-riscv-gcc-linux-x64-builder
+      RISCV_GNU_TOOLCHAIN_REF: ${{ github.event.inputs.toolchain_ref || 'master' }}
+      JOBS: ${{ github.event.inputs.jobs || '8' }}
+      LOG_NAME: build-${{ github.run_id }}-${{ github.run_attempt }}.log
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /usr/share/dotnet || true
+          sudo rm -rf /opt/ghc || true
+          sudo rm -rf /usr/local/share/boost || true
+          docker system prune -af || true
+          df -h
+
+      - name: Build Docker image
+        run: docker build -f Dockerfile.builder -t "$IMAGE_NAME" .
+
+      - name: Run toolchain build
+        run: |
+          mkdir -p out
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -v "$GITHUB_WORKSPACE/out:/out" \
+            -e JOBS="$JOBS" \
+            -e RISCV_GNU_TOOLCHAIN_REF="$RISCV_GNU_TOOLCHAIN_REF" \
+            "$IMAGE_NAME" \
+            /bin/bash -lc "set -o pipefail; bash /work/build.sh 2>&1 | tee /out/$LOG_NAME"
+
+      - name: Summarize outputs
+        if: success()
+        run: |
+          {
+            echo '## Release Outputs'
+            echo
+            echo '```text'
+            ls -lh out
+            echo '```'
+            echo
+            echo '```text'
+            cat out/*.build-info.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hpm-riscv32-unknown-elf-linux-x64-logs
+          path: out/*.log
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Upload release artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hpm-riscv32-unknown-elf-linux-x64
+          path: |
+            out/*.tar.xz
+            out/*.build-info.txt
+            out/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Publish GitHub Release
+        if: success() && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.tar.xz
+            out/*.build-info.txt
+            out/*.sha256
+          generate_release_notes: true
